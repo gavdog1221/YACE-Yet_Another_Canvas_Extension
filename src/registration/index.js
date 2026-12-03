@@ -24,45 +24,91 @@ function showStatus(text, tone = 'info') {
 }
 
 let termSelectionHandled = false;
+let lastRacEl = null;
+
+function normTermText(s) {
+  return String(s || '').toLowerCase().replace(/\(view only\)/g, '').replace(/\s+/g, ' ').trim();
+}
+
+// Fill the RAC / alternate PIN box if it is on screen right now. Never blocks,
+// and never depends on whether we typed the term ourselves: Banner only renders
+// this field AFTER a term is picked, so it has to be retried on later ticks.
+function fillRacIfPresent(data) {
+  if (!data.racCode) return false;
+  const racInput = document.getElementById('input_alt_pin');
+  if (!racInput || racInput === lastRacEl || racInput.value) return false;
+  lastRacEl = racInput;
+  setInputValue(racInput, data.racCode);
+  showStatus('Filled RAC code. Click Continue when ready.', 'ok');
+  return true;
+}
+
+// Click the dropdown entry whose text matches the saved term (e.g. "Spring 2027").
+async function clickTermOption(term) {
+  const want = normTermText(term);
+  const opt = await waitForElement(() => {
+    const cands = document.querySelectorAll(
+      '.select2-results li, .select2-result-label, [role="option"], ul[role="listbox"] li',
+    );
+    for (const el of cands) {
+      if (normTermText(el.textContent) === want) return el;
+    }
+    return null;
+  }, { timeout: 4000, interval: 150 });
+  if (!opt) return false;
+  for (const type of ['mouseover', 'mousedown', 'mouseup', 'click']) {
+    opt.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+  }
+  return true;
+}
 
 // PAGE 1: Initial Term & RAC Code Selection Page (Before hitting Continue)
 async function handleInitialTermPage(data) {
+  // RAC first: instant, and covers the case where the term is already chosen
+  // (by you or by an earlier tick) and the PIN field has just appeared.
+  if (fillRacIfPresent(data)) return true;
+
   if (termSelectionHandled) return true;
 
   // The combobox dropdown ONLY exists on the initial term selection screen
   const comboContainer = document.getElementById('term-search-combobox');
   if (!comboContainer) return false;
 
+  // If the saved term is already showing as the selection, nothing to do.
+  if (data.term && normTermText(comboContainer.textContent).includes(normTermText(data.term))) {
+    termSelectionHandled = true;
+    return true;
+  }
+
   showStatus('Initial Term Screen: Click the Term dropdown to select your semester.', 'info');
 
-  // Wait for user to open the term dropdown
+  // Short wait only. A long wait here blocks every later tick, which is what
+  // used to stop the RAC code from being filled after the term was picked.
   const searchInput = await waitForElement(() => {
     const activeEl = document.activeElement;
     if (activeEl && activeEl.tagName === 'INPUT' && activeEl.type !== 'hidden') {
       return activeEl;
     }
     return comboContainer.querySelector('input:not([type="hidden"])');
-  }, { timeout: 30000, interval: 200 });
+  }, { timeout: 1500, interval: 200 });
 
   if (searchInput && data.term && !searchInput.value) {
     showStatus(`Typing "${data.term}" and selecting...`, 'info');
-    
-    // Type into term dropdown and press Enter
     setInputValue(searchInput, data.term);
-    searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true }));
-    searchInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', keyCode: 13, bubbles: true }));
-    
+
+    // Prefer clicking the matching dropdown entry; fall back to Enter.
+    const clicked = await clickTermOption(data.term);
+    if (!clicked) {
+      searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true }));
+      searchInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', keyCode: 13, bubbles: true }));
+    }
     termSelectionHandled = true;
   }
 
-  // Populate RAC/PIN code if the field is present on Page 1
+  // The PIN field shows up shortly after the term is applied. Give it a moment
+  // here; later ticks (DOM changes + the poll below) keep retrying anyway.
   if (data.racCode) {
-    const racInput = await waitForElement(() => document.getElementById('input_alt_pin'), { timeout: 3000 });
-    if (racInput && !racInput.value) {
-      setInputValue(racInput, data.racCode);
-      showStatus('Filled RAC code. Click Continue when ready.', 'ok');
-      return true;
-    }
+    await waitForElement(() => (fillRacIfPresent(data) || lastRacEl) ? true : null, { timeout: 6000, interval: 250 });
   }
 
   return true;
@@ -299,6 +345,16 @@ async function safeTick() {
 }
 
 safeTick();
+
+// Page 1 can change without a DOM mutation we notice (focus moves, the PIN field
+// appears after an AJAX call), so poll lightly while it is showing. Page 2 is
+// excluded so CRNs are not re-filled over and over.
+setInterval(() => {
+  const onPage2 = document.getElementById('enterCRNs-tab') || document.getElementById('tabs-classSearch');
+  const onPage1 = document.getElementById('term-search-combobox') || document.getElementById('input_alt_pin');
+  if (onPage1 && !onPage2) safeTick();
+}, 1500);
+
 let debounceTimer = null;
 const observer = new MutationObserver(() => {
   clearTimeout(debounceTimer);

@@ -11,8 +11,9 @@ const UNH_ACADEMIC_CALENDAR_ICS = 'https://25livepub.collegenet.com/calendars/un
 // (courses.unh.edu /class/{termCode}/{crn} pages) — no auth, no session,
 // and no requirement that a WebCat tab be open. WebCat itself is only
 // consulted for its public term list, and only when the saved term label
-// can't be mapped from its deterministic scheme (<year><season>: fall=10,
-// january=30, spring=50, summer=70).
+// can't be mapped from its deterministic scheme (<academic year><season>:
+// fall=10, january=30, spring=50, summer=70; Jan/Spring/Summer use the
+// previous calendar year, e.g. Spring 2027 = 202650).
 
 const WEBCAT_BASE = 'https://webcat.unh.edu/StudentRegistrationSsb/ssb';
 const webCatTermCache = new Map();
@@ -30,15 +31,8 @@ function matchWebCatTermCode(terms, label) {
     const L = String(label).toLowerCase().trim().replace(/\s+/g, ' ');
     if (!L) return null;
 
-    // UNH term codes: <year><season> where fall=10, january=30,
-    // spring=50, summer=70 (verified via getTerms).
-    const yearMatch = L.match(/(20\d\d)/);
-    const season = /summer/.test(L) ? '70'
-        : /january|j[-\s]?term|winter/.test(L) ? '30'
-        : /spring/.test(L) ? '50'
-        : /fall/.test(L) ? '10' : '';
-    if (yearMatch && season) {
-        const want = yearMatch[1] + season;
+    const want = termCodeFromLabel(L);
+    if (want) {
         const hit = terms.find(t => t.code === want);
         if (hit) return hit.code;
     }
@@ -62,26 +56,39 @@ async function getWebCatTermCode(label) {
     return code;
 }
 
-// Deterministic mapping for typical saved labels ("Fall 2026" -> "202610").
+// Deterministic mapping for typical saved labels. UNH codes use the
+// ACADEMIC year: the year in the code is the year of the fall that starts
+// the academic year, so January/Spring/Summer use the previous year.
+//   "Fall 2026" -> "202610", "January 2027" -> "202630",
+//   "Spring 2027" -> "202650", "Summer 2027" -> "202670"
 function termCodeFromLabel(label) {
     const L = String(label || '').toLowerCase().trim().replace(/\(view only\)/g, '').replace(/\s+/g, ' ');
     const yearMatch = L.match(/(20\d\d)/);
-    const season = /summer/.test(L) ? '70'
-        : /january|j[-\s]?term|winter/.test(L) ? '30'
-        : /spring/.test(L) ? '50'
-        : /fall/.test(L) ? '10' : '';
-    if (yearMatch && season) return yearMatch[1] + season;
-    return null;
+    if (!yearMatch) return null;
+    const y = parseInt(yearMatch[1], 10);
+    let codeYear, season;
+    if (/fall/.test(L)) { season = '10'; codeYear = y; }
+    else if (/january|j[-\s]?term|winter/.test(L)) { season = '30'; codeYear = y - 1; }
+    else if (/spring/.test(L)) { season = '50'; codeYear = y - 1; }
+    else if (/summer/.test(L)) { season = '70'; codeYear = y - 1; }
+    else return null;
+    // Pre-2010 terms use a different scheme (e.g. 200902); let the
+    // WebCat term list resolve those.
+    if (codeYear < 2010) return null;
+    return String(codeYear) + season;
 }
 
-// "202410" -> "Fall 2024" (season codes match WebCat: fall=10, jan=30,
-// spring=50, summer=70). Used to label course-search results by term.
+// "202610" -> "Fall 2026", "202650" -> "Spring 2027" (academic-year codes;
+// season codes match WebCat: fall=10, jan=30, spring=50, summer=70).
+// Used to label course-search results by term.
 function termCodeToLabel(code) {
     const s = String(code || '');
-    const year = s.slice(0, 4);
+    const year = parseInt(s.slice(0, 4), 10);
+    const suffix = s.slice(4);
     const seasonMap = { '10': 'Fall', '30': 'January', '50': 'Spring', '70': 'Summer' };
-    const season = seasonMap[s.slice(4)];
-    return year && season ? `${season} ${year}` : (s || '');
+    const season = seasonMap[suffix];
+    if (!year || !season || year < 2010) return s || '';
+    return `${season} ${suffix === '10' ? year : year + 1}`;
 }
 
 const COURSES_BASE = 'https://courses.unh.edu';
@@ -852,14 +859,9 @@ browser.runtime.onMessage.addListener((request) => {
                 // (already a UNH term code). When absent, map the saved
                 // label to a term code via WebCat's public term list.
                 const termCode = request.termCode || await getWebCatTermCode(termLabel);
+                let termEmpty = false;
                 if (!request.termCode) {
-                    const available = await termHasSections(termCode);
-                    if (available === false) {
-                        return {
-                            success: false,
-                            error: '\u201C' + termLabel + '\u201D (' + termCode + ') isn\u2019t available in the UNH course catalog yet \u2014 sections for that semester haven\u2019t been published on courses.unh.edu. Check that the saved term is a currently-open semester, then retry.',
-                        };
-                    }
+                    termEmpty = (await termHasSections(termCode)) === false;
                 }
                 const sections = [];
                 for (const crn of crns) {
@@ -878,6 +880,12 @@ browser.runtime.onMessage.addListener((request) => {
                     }
                     coursePageCache.set(cacheKey, { t: Date.now(), section });
                     sections.push(section);
+                }
+                if (termEmpty && sections.every(s => s.error)) {
+                    return {
+                        success: false,
+                        error: '\u201C' + termLabel + '\u201D (' + termCode + ') has no sections on courses.unh.edu yet, and none of your CRNs were found. The catalog usually lags WebCat; try again later.',
+                    };
                 }
                 return { success: true, termLabel, termCode, sections };
             } catch (e) {
