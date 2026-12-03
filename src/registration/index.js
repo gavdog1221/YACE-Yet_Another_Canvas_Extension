@@ -17,11 +17,16 @@ function showStatus(text, tone = 'info') {
   if (!el) {
     el = document.createElement('div');
     el.id = STATUS_ID;
-    document.body.appendChild(el);
+    (document.body || document.documentElement).appendChild(el);
   }
-  el.className = `yace-reg-status yace-reg-status-${tone}`;
-  el.textContent = text;
+  const cls = `yace-reg-status yace-reg-status-${tone}`;
+  // Only touch the DOM when something changed, so our own status updates never
+  // look like page changes to the MutationObserver.
+  if (el.className !== cls) el.className = cls;
+  if (el.textContent !== text) el.textContent = text;
 }
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let termSelectionHandled = false;
 let lastRacEl = null;
@@ -40,6 +45,31 @@ function fillRacIfPresent(data) {
   lastRacEl = racInput;
   setInputValue(racInput, data.racCode);
   showStatus('Filled RAC code. Click Continue when ready.', 'ok');
+  return true;
+}
+
+let continueClicked = false;
+
+function termLooksSelected(data) {
+  if (!data.term) return true;
+  const combo = document.getElementById('term-search-combobox');
+  return !!combo && normTermText(combo.textContent).includes(normTermText(data.term));
+}
+
+// Click Continue (#term-go) to move on to the page where CRNs are entered.
+// Only once per page load, and only when the saved term is showing as selected
+// and the RAC box holds the saved RAC code, so a wrong or half-filled form is
+// never submitted and a bad RAC is never retried in a loop.
+async function maybeClickContinue(data) {
+  if (continueClicked || !data.racCode) return false;
+  const racInput = document.getElementById('input_alt_pin');
+  const goBtn = document.getElementById('term-go');
+  if (!racInput || !goBtn || goBtn.disabled) return false;
+  if (racInput.value !== data.racCode || !termLooksSelected(data)) return false;
+  continueClicked = true;
+  showStatus('Term and RAC code filled. Continuing to registration...', 'ok');
+  await sleep(600); // let Banner register the new values first
+  goBtn.click();
   return true;
 }
 
@@ -66,7 +96,8 @@ async function clickTermOption(term) {
 async function handleInitialTermPage(data) {
   // RAC first: instant, and covers the case where the term is already chosen
   // (by you or by an earlier tick) and the PIN field has just appeared.
-  if (fillRacIfPresent(data)) return true;
+  fillRacIfPresent(data);
+  if (await maybeClickContinue(data)) return true;
 
   if (termSelectionHandled) return true;
 
@@ -109,94 +140,129 @@ async function handleInitialTermPage(data) {
   // here; later ticks (DOM changes + the poll below) keep retrying anyway.
   if (data.racCode) {
     await waitForElement(() => (fillRacIfPresent(data) || lastRacEl) ? true : null, { timeout: 6000, interval: 250 });
+    await maybeClickContinue(data);
   }
 
   return true;
 }
 
-let crnTabClickAttempted = false;
-
 // PAGE 2: Main Registration Hub (After hitting Continue)
-async function ensureEnterCrnTabActive() {
-  const crnsContainer = document.getElementById('crns');
-  if (crnsContainer && crnsContainer.children.length > 0) return true;
+let crnsDone = false;
+let crnFillPasses = 0;
 
-  const tabLink = document.getElementById('enterCRNs-tab');
-  if (!tabLink) return false;
-  if (crnTabClickAttempted) return false;
-  
-  crnTabClickAttempted = true;
-  tabLink.click();
-  return true;
+function getCrnInputs() {
+  const container = document.getElementById('crns');
+  return container ? Array.from(container.querySelectorAll('input[id^="txt_crn"]')) : [];
 }
 
+// Make sure the "Enter CRNs" tab is showing and Banner has rendered the CRN rows.
+// Banner builds the rows when the tab is activated, and its tab widget may not be
+// initialised yet on the first attempt, so retry the click a few times.
+async function ensureEnterCrnTabActive() {
+  if (getCrnInputs().length > 0) return true;
+  const tabLink = document.getElementById('enterCRNs-tab');
+  if (!tabLink) return false;
+  for (let attempt = 0; attempt < 5 && getCrnInputs().length === 0; attempt++) {
+    tabLink.click();
+    await waitForElement(() => (getCrnInputs().length > 0 ? true : null), { timeout: 1500, interval: 100 });
+  }
+  return getCrnInputs().length > 0;
+}
+
+// Click "+ Add Another CRN" until there are enough rows. Banner re-renders the
+// rows after each click, so pause briefly before re-reading them.
 async function ensureCrnRowCount(count) {
-  const crnsContainer = document.getElementById('crns');
-  if (!crnsContainer) return [];
-  let inputs = Array.from(crnsContainer.querySelectorAll('input[id^="txt_crn"]'));
-  let attempts = 0;
-  
-  while (inputs.length < count && attempts < count + 2) {
+  let inputs = getCrnInputs();
+  for (let attempts = 0; inputs.length < count && attempts < count + 3; attempts++) {
     const addBtn = document.getElementById('addAnotherCRN');
     if (!addBtn) break;
     const before = inputs.length;
     addBtn.click();
-    await waitForElement(
-      () => crnsContainer.querySelectorAll('input[id^="txt_crn"]').length > before ? true : null,
-      { timeout: 3000 },
-    );
-    inputs = Array.from(crnsContainer.querySelectorAll('input[id^="txt_crn"]'));
-    attempts++;
+    await waitForElement(() => (getCrnInputs().length > before ? true : null), { timeout: 3000 });
+    await sleep(150);
+    inputs = getCrnInputs();
   }
   return inputs;
 }
 
+function fillCrnInputs(crns) {
+  const inputs = getCrnInputs(); // always re-read: rows may have been re-rendered
+  crns.forEach((crn, i) => {
+    const el = inputs[i];
+    if (!el) return;
+    el.removeAttribute('disabled');
+    el.removeAttribute('readonly');
+    if (el.value !== crn) setInputValue(el, crn);
+  });
+}
+
+function crnsAllFilled(crns) {
+  const inputs = getCrnInputs();
+  return crns.every((crn, i) => inputs[i] && inputs[i].value === crn);
+}
+
 async function fillCrns(data) {
-  // 1. Force navigate to "Enter CRNs" tab
-  const tabReady = await ensureEnterCrnTabActive();
-  if (!tabReady) return false;
+  if (crnsDone) return true;
 
-  const crnsContainer = document.getElementById('crns');
-  const firstCrnInput = await waitForElement(
-    () => crnsContainer ? crnsContainer.querySelector('input[id^="txt_crn"]') : null,
-    { timeout: 4000 },
-  );
-
-  if (!firstCrnInput) {
-    showStatus('Click the "Enter CRNs" tab to reveal input fields.', 'warn');
-    return false;
-  }
-
-  const crns = (data.crns || []).map(c => c.trim()).filter(Boolean);
+  const crns = (data.crns || []).map(c => String(c).trim()).filter(Boolean);
   if (!crns.length) {
     showStatus('No saved CRNs found in storage.', 'warn');
     return true;
   }
 
-  // 2. Ensure enough rows exist and populate each CRN
-  const inputs = await ensureCrnRowCount(crns.length);
-  
-  crns.forEach((crn, i) => {
-    if (inputs[i]) {
-      inputs[i].removeAttribute('disabled');
-      inputs[i].removeAttribute('readonly');
-
-      // Dispatch full input sequence to update Banner UI
-      setInputValue(inputs[i], crn);
-
-      // Force Banner Backbone model synchronization
-      if (window.Registration && window.Registration.models && window.Registration.models.crnModel) {
-        try {
-          window.Registration.models.crnModel.set(`crn_${i}`, crn);
-        } catch (e) {
-          // Model sync fallback
-        }
-      }
+  // 1. Open the "Enter CRNs" tab and wait for Banner to render the rows
+  const tabReady = await ensureEnterCrnTabActive();
+  if (!tabReady) {
+    crnFillPasses++;
+    if (crnFillPasses >= 4) {
+      crnsDone = true;
+      showStatus('Could not open the "Enter CRNs" tab. Click it yourself and reload the page.', 'warn');
+    } else {
+      showStatus('Waiting for the CRN fields to appear...', 'info');
     }
-  });
+    return false;
+  }
 
-  showStatus(`Filled ${Math.min(crns.length, inputs.length)} CRN(s). Click Add to Summary when ready.`, 'ok');
+  // 2. Add rows until there is one per CRN
+  showStatus(`Filling ${crns.length} CRN(s)...`, 'info');
+  await ensureCrnRowCount(crns.length);
+
+  // 3. Fill, wait, verify. Banner can re-render the rows right after they are
+  //    filled (which wipes the values), so check again and refill if needed.
+  let ok = false;
+  for (let attempt = 0; attempt < 4 && !ok; attempt++) {
+    fillCrnInputs(crns);
+    await sleep(700);
+    ok = crnsAllFilled(crns);
+    if (!ok) await ensureCrnRowCount(crns.length);
+  }
+
+  if (!ok) {
+    crnFillPasses++;
+    if (crnFillPasses >= 3) {
+      crnsDone = true;
+      showStatus('Could not fill all CRN boxes automatically. Enter them by hand.', 'warn');
+    } else {
+      showStatus('CRN boxes did not keep their values, retrying...', 'info');
+    }
+    return false;
+  }
+
+  crnsDone = true;
   showCrnPreview(data); // fire-and-forget preview (never blocks autofill)
+
+  // 4. Click "Add to Summary". That only loads the CRNs into the Summary panel.
+  //    It does NOT register anything: the person still has to click Submit
+  //    themselves, so Submit (#saveButton) is deliberately never touched here.
+  await sleep(300);
+  if (!crnsAllFilled(crns)) fillCrnInputs(crns);
+  const addBtn = document.getElementById('addCRNbutton');
+  if (addBtn && !addBtn.disabled) {
+    addBtn.click();
+    showStatus(`Added ${crns.length} CRN(s) to the Summary. Review them, then click Submit to register.`, 'ok');
+  } else {
+    showStatus(`Filled ${crns.length} CRN(s). Click Add to Summary, then Submit.`, 'ok');
+  }
   return true;
 }
 
@@ -222,7 +288,7 @@ function getPreviewPanel() {
     panel.querySelector('.yace-pv-close').addEventListener('click', () => {
       panel.classList.add('yace-pv-hidden');
     });
-    document.body.appendChild(panel);
+    (document.body || document.documentElement).appendChild(panel);
   }
   return panel;
 }
@@ -312,23 +378,33 @@ async function showCrnPreview(data) {
   renderPreviewConflicts(panel, sections);
 }
 
+function pageState() {
+  return {
+    onPage2: !!(document.getElementById('enterCRNs-tab') || document.getElementById('tabs-classSearch')),
+    onPage1: !!(document.getElementById('term-search-combobox') || document.getElementById('input_alt_pin')),
+  };
+}
+
 async function tick() {
+  const { onPage1, onPage2 } = pageState();
+  if (!onPage1 && !onPage2) return;
+  if (onPage2 && crnsDone) return;
+
   const data = await getRegistrationData();
   if (!data.term && !data.racCode && !(data.crns || []).some(Boolean)) {
     return;
   }
 
-  // DETECTION 1: We are on PAGE 2 (Class Search / CRN tabs are present)
-  if (document.getElementById('enterCRNs-tab') || document.getElementById('tabs-classSearch')) {
+  // PAGE 2 (Class Search / CRN tabs are present)
+  if (onPage2) {
+    // Let the page and Banner's own scripts finish loading first.
+    if (document.readyState !== 'complete') return;
     await fillCrns(data);
     return;
   }
 
-  // DETECTION 2: We are on PAGE 1 (Initial Term / RAC selection screen)
-  if (document.getElementById('term-search-combobox') || document.getElementById('input_alt_pin')) {
-    await handleInitialTermPage(data);
-    return;
-  }
+  // PAGE 1 (Initial Term / RAC selection screen)
+  await handleInitialTermPage(data);
 }
 
 let ticking = false;
@@ -344,20 +420,21 @@ async function safeTick() {
   }
 }
 
+// This content script runs at document_start, when document.body does not exist
+// yet. Observe documentElement (it always exists) and also poll lightly: tick()
+// is a cheap DOM check until one of the WebCat pages is actually on screen.
 safeTick();
-
-// Page 1 can change without a DOM mutation we notice (focus moves, the PIN field
-// appears after an AJAX call), so poll lightly while it is showing. Page 2 is
-// excluded so CRNs are not re-filled over and over.
-setInterval(() => {
-  const onPage2 = document.getElementById('enterCRNs-tab') || document.getElementById('tabs-classSearch');
-  const onPage1 = document.getElementById('term-search-combobox') || document.getElementById('input_alt_pin');
-  if (onPage1 && !onPage2) safeTick();
-}, 1500);
+setInterval(safeTick, 1500);
 
 let debounceTimer = null;
-const observer = new MutationObserver(() => {
+const observer = new MutationObserver((mutations) => {
+  // Ignore changes inside our own status/preview widgets.
+  const foreign = mutations.some((m) => {
+    const el = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+    return !(el && el.closest && el.closest('#yace-reg-status, #yace-crn-preview'));
+  });
+  if (!foreign) return;
   clearTimeout(debounceTimer);
   debounceTimer = setTimeout(safeTick, 300);
 });
-observer.observe(document.body, { childList: true, subtree: true });
+observer.observe(document.documentElement, { childList: true, subtree: true });
