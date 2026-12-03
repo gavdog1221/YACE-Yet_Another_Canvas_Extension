@@ -40,6 +40,68 @@ fetches):
 
 ---
 
+## Quick start: auto-registration (clone & go)
+
+Only want the WebCat auto-registration? You don't need to read or edit any
+code. You need **git**, **Node.js 18+**, and **Firefox** (recommended) or
+Chrome.
+
+1. **Clone and build** (replace `<repo-url>` with this repo's URL):
+
+   ```bash
+   git clone <repo-url>
+   cd yace
+   npm install
+   npm run build
+   ```
+
+2. **Load the extension** — Firefox: open `about:debugging#/runtime/this-firefox`
+   → **Load Temporary Add-on…** → pick `manifest.json`. Chrome: open
+   `chrome://extensions` → turn on **Developer mode** → **Load unpacked** →
+   pick the `yace` folder. (Firefox removes temporary add-ons when it closes,
+   so repeat this step each session.)
+
+3. **Save your registration info once.** Open `mycourses.unh.edu`, log in, click
+   **Campus & Tools** → **WebCat Reg**, and enter:
+   - your **RAC code** (Registration Access Code)
+   - the **term**, typed exactly as WebCat's dropdown shows it (e.g. `Spring 2027`)
+   - your **CRNs**, one per box (a lecture and its lab have separate CRNs)
+
+   This is stored only in your browser's extension storage. The RAC is only ever
+   typed into WebCat; the CRN preview sends just the term and CRNs to
+   `courses.unh.edu`.
+
+4. **Go to WebCat** (`webcat.unh.edu`), log in, and open **Registration →
+   Register for Classes**. When you reach **Select a Term**, the extension
+   takes over:
+   1. picks your term and types your RAC code
+   2. clicks **Continue**
+   3. opens the **Enter CRNs** tab, adds as many CRN boxes as it needs, and
+      fills them in
+   4. clicks **Add to Summary**
+
+   A small status banner shows what it's doing, and a CRN preview panel lists
+   each course with time-conflict warnings.
+
+5. **Review the Summary panel, then click Submit (bottom right) yourself.** The
+   extension never clicks Submit, so nothing is actually registered until you
+   do.
+
+**Good to know**
+
+- UNH's own rules still apply (registration time ticket, holds, a valid RAC). If
+  Banner shows an error, fix it and retry. The extension clicks **Continue** only
+  once per page load, so a wrong RAC is never retried in a loop.
+- The term text has to match the WebCat dropdown. `Spring 2027` works;
+  `Spring '27` won't.
+- Nothing happening? Make sure you ran `npm run build` (the `dist/` folder must
+  exist). After pulling updates, rebuild, reload the add-on, and hard-refresh
+  WebCat.
+- If the CRN preview says a term has "no sections yet," that only affects the
+  preview (the public catalog sometimes lags WebCat). Autofill still works.
+
+---
+
 ## How it works
 
 The dashboard widget is injected into Canvas `#right-side` at `document_start`,
@@ -140,8 +202,8 @@ src/content/              ── dashboard bundle ──
 └── handlers/
     └── keyboard-shortcuts.js  Global shortcuts + card navigation
 src/registration/         ── WebCat autofill bundle ──
-├── index.js              Page-1 term/RAC fill, Page-2 CRN autofill, preview
-│                         panel with time-conflict warnings
+├── index.js              Page-1 term/RAC fill + Continue, Page-2 CRN autofill +
+│                         Add to Summary, preview panel with time-conflict warnings
 └── dom-utils.js          waitForElement / setInputValue helpers
 src/shared/               Bundled into BOTH outputs (dependency-free)
 ├── registration-storage.js  browser.storage.local bridge (dashboard ↔ WebCat)
